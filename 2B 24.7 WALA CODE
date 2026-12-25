@@ -1,0 +1,210 @@
+float Kp = 0.09;
+const float Kd = 1.21;
+const int BASE_SPEED  = 125;
+const int TURN_SPEED  = 98;
+const int CREEP_MS    = 45;
+const int END_MS      = 150;
+const int GAP_MS      = 220;
+const int OBSTACLE_CM = 14;
+
+// Experiment switches: change one at a time
+const bool SMOOTH_BENDS = true;  // curve round sharp bends without stopping
+const int  BEND_OUTER   = 140;   // outer wheel speed in a bend
+const int  BEND_INNER   = -50;   // inner wheel speed in a bend
+const int  STOP_MS      = 15;    // pause before a turn
+const int  SETTLE_MS    = 10;    // pause after a turn
+
+const byte PWMA = 6, AIN1 = A1, AIN2 = A0;
+const byte PWMB = 5, BIN1 = A2, BIN2 = A3;
+const byte CS_PIN = 10, DOUT_PIN = 11, ADDR_PIN = 12, CLK_PIN = 13;
+const byte TRIG = 3, ECHO = 2;
+
+int raw[5], cal[5];
+int whiteRef, blackRef, lastError = 0;
+unsigned long lastPing = 0, ignoreUntil = 0;
+byte nearCount = 0;
+
+void setMotor(byte pwm, byte in1, byte in2, int speed) {
+  speed = constrain(speed, -255, 255);
+  digitalWrite(in1, speed >= 0 ? LOW : HIGH);
+  digitalWrite(in2, speed >= 0 ? HIGH : LOW);
+  analogWrite(pwm, abs(speed));
+}
+
+void drive(int left, int right) {
+  setMotor(PWMA, AIN1, AIN2, left);
+  setMotor(PWMB, BIN1, BIN2, right);
+}
+
+void finish() {
+  drive(0, 0);
+  while (true) delay(100);
+}
+
+int adcTransfer(byte channel) {
+  int value = 0;
+  digitalWrite(CS_PIN, LOW);
+  delayMicroseconds(2);
+  for (byte i = 0; i < 10; i++) {
+    digitalWrite(ADDR_PIN, (i < 4) ? ((channel >> (3 - i)) & 1) : LOW);
+    value = (value << 1) | digitalRead(DOUT_PIN);
+    digitalWrite(CLK_PIN, HIGH);
+    digitalWrite(CLK_PIN, LOW);
+  }
+  digitalWrite(CS_PIN, HIGH);
+  delayMicroseconds(25);
+  return value;
+}
+
+void readRaw() {
+  adcTransfer(0);
+  for (byte i = 1; i <= 5; i++) raw[i - 1] = adcTransfer(i % 5);
+}
+
+void readLine() {
+  readRaw();
+  for (byte i = 0; i < 5; i++) {
+    long v = map(raw[i], blackRef, whiteRef, 0, 1000);
+    cal[i] = constrain((v - 500) * 2, 0, 1000);
+  }
+}
+
+bool on(byte i)  { return cal[i] > 500; }
+bool allOn()     { return on(0) && on(1) && on(2) && on(3) && on(4); }
+bool anyOn()     { return on(0) || on(1) || on(2) || on(3) || on(4); }
+bool centreOn()  { return on(1) || on(2) || on(3); }
+
+bool obstacle() {
+  if (millis() - lastPing < 50) return false;
+  lastPing = millis();
+  digitalWrite(TRIG, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG, LOW);
+  float cm = pulseIn(ECHO, HIGH, 6000) * 0.0343 / 2;
+  nearCount = (cm > 0 && cm < OBSTACLE_CM) ? nearCount + 1 : 0;
+  return nearCount >= 2;
+}
+
+void turn(int dir, int minMs) {
+  drive(0, 0);
+  delay(STOP_MS);
+  drive(dir * TURN_SPEED, -dir * TURN_SPEED);
+  delay((long)minMs * 75 / TURN_SPEED);
+  unsigned long t = millis();
+  do { readLine(); } while (on(2) && millis() - t < 600);
+  t = millis();
+  do { readLine(); } while (!on(2) && millis() - t < 1200);
+  drive(0, 0);
+  delay(SETTLE_MS);
+  lastError = 0;
+  nearCount = 0;
+  ignoreUntil = millis() + 200;
+}
+
+void junction() {
+  bool left = on(0), right = on(4);
+  unsigned long t = millis();
+  drive(BASE_SPEED, BASE_SPEED);
+  while (millis() - t < CREEP_MS) {
+    readLine();
+    left  |= on(0);
+    right |= on(4);
+  }
+
+  t = millis();
+  while (allOn() && millis() - t < END_MS) readLine();
+  if (allOn()) finish();
+
+  bool straight = centreOn();
+
+  if (right) {
+    turn(1, 70);
+  } else if (left && !straight) {
+    t = millis();
+    while (millis() - t < 100) {
+      readLine();
+      if (on(2) || on(3)) { ignoreUntil = millis() + 200; return; }
+    }
+    drive(-BASE_SPEED, -BASE_SPEED);
+    delay(100);
+    turn(-1, 70);
+  }
+  ignoreUntil = millis() + 200;
+}
+
+void lineLost() {
+  if (abs(lastError) > 500) {
+    int dir = lastError > 0 ? 1 : -1;
+    if (SMOOTH_BENDS) {
+      unsigned long start = millis();
+      drive(dir > 0 ? BEND_OUTER : BEND_INNER, dir > 0 ? BEND_INNER : BEND_OUTER);
+      while (millis() - start < 500) {
+        readLine();
+        if (on(2)) { lastError = 0; ignoreUntil = millis() + 100; return; }
+      }
+    }
+    turn(dir, 0);   // normal turn, also the backup
+    return;
+  }
+  unsigned long t = millis();
+  drive(BASE_SPEED, BASE_SPEED);
+  while (millis() - t < GAP_MS) {
+    readLine();
+    if (anyOn()) { ignoreUntil = 0; return; }
+  }
+  drive(-BASE_SPEED, -BASE_SPEED);
+  delay(GAP_MS);
+  turn(1, 150);
+}
+
+void followLine() {
+  long sum = 0, weighted = 0;
+  for (byte i = 1; i <= 3; i++) {
+    sum += cal[i];
+    weighted += (long)cal[i] * i * 1000;
+  }
+  int error = weighted / sum - 2000;
+  int correction = Kp * error + Kd * (error - lastError);
+  lastError = error;
+  drive(BASE_SPEED + correction, BASE_SPEED - correction);
+  delay(5);
+}
+
+void calibrate() {
+  readRaw();
+  long sum = 0;
+  for (byte i = 0; i < 5; i++) sum += raw[i];
+  whiteRef = blackRef = sum / 5;
+
+  unsigned long t = millis(), found = 0;
+  drive(130, 130);
+  while (!found || millis() - found < 160) {
+    readRaw();
+    for (byte i = 0; i < 5; i++)
+      if (abs(raw[i] - whiteRef) > abs(blackRef - whiteRef)) blackRef = raw[i];
+    if (!found && abs(blackRef - whiteRef) > 150) found = millis();
+    if (!found && millis() - t > 4000) finish();
+  }
+  t = millis();
+  do { readLine(); } while ((on(0) || on(4)) && millis() - t < 1500);
+}
+
+void setup() {
+  const byte outputs[] = {PWMA, AIN1, AIN2, PWMB, BIN1, BIN2, CS_PIN, ADDR_PIN, CLK_PIN, TRIG};
+  for (byte i = 0; i < sizeof(outputs); i++) pinMode(outputs[i], OUTPUT);
+  pinMode(DOUT_PIN, INPUT);
+  pinMode(ECHO, INPUT);
+  digitalWrite(CS_PIN, HIGH);
+  calibrate();
+}
+
+void loop() {
+  if (obstacle()) { turn(1, 150); return; }
+
+  readLine();
+  if ((on(0) || on(4)) && millis() > ignoreUntil) junction();
+  else if (!centreOn()) lineLost();
+  else followLine();
+}
